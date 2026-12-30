@@ -3,12 +3,13 @@ SRJBTK - Pure Python WhatsApp Pilgrim Registration Parser (UAT)
 
 Reads raw WhatsApp messages from `darshanmanagement.warequests`, parses them
 in pure Python (no LLMs/agents), resolves master IDs from PostgreSQL:
-  - Service ('Darshan' | 'Aarti') & Service Type ID (Sugam=1, Vishist=2; Aarti types)
-  - Slot ID (Darshan slots / Aarti slots)
+  - Service ('Darshan' | 'Aarti') & Service Type ID (Aarti=1, Darshan=2)
+  - Slot ID & Slot Name (Darshan slots / Aarti slots)
   - Service Date (DATE)
-  - Pilgrim details (name, age, gender, is_primary, aadhaar, mobile)
+  - Pilgrim details (name, age, gender, is_primary, idprooftypeid, idprooftypeno, mobile)
   - State ID (statemaster) & District ID (districtmaster)
-  - Remarks (full raw WhatsApp message)
+  - Created By (resolved from darshanmanagement.wareferralcontacts)
+  - Remarks (full raw WhatsApp message in warequestsparsed; 'parsed' or error in warequests)
 and inserts the parsed pilgrim rows into `darshanmanagement.warequestsparsed`.
 """
 import logging
@@ -116,6 +117,100 @@ def norm_aadhaar(v: Any, required: bool = False) -> Tuple[Optional[str], Optiona
     if not re.fullmatch(r"\d{12}", d):
         return None, "Aadhaar must be exactly 12 digits"
     return d, None
+
+
+_ID_PROOF_TYPE_MAP = {
+    "aadhaar": 1,
+    "driving_license": 4,
+    "passport": 7,
+    "voter_id": 9,
+}
+
+_ID_PROOF_KEYWORDS = (
+    (1, re.compile(r"\b(aadhaar|aadhar|adhaar|uid)\b(?:\s*(?:card|no|number))?", re.I)),
+    (4, re.compile(r"\b(driving\s*licen[cs]e|dl)\b(?:\s*(?:no|number))?", re.I)),
+    (7, re.compile(r"\b(passport)\b(?:\s*(?:no|number))?", re.I)),
+    (9, re.compile(r"\b(voter\s*id|epic|voter\s*card)\b(?:\s*(?:card|no|number))?", re.I)),
+)
+
+
+def _detect_id_proof_type(text_val: Optional[str]) -> Optional[int]:
+    if not text_val:
+        return None
+    s = str(text_val).strip()
+    if s in _ID_PROOF_TYPE_MAP:
+        return _ID_PROOF_TYPE_MAP[s]
+    if s.isdigit() and int(s) in (1, 4, 7, 9):
+        return int(s)
+    for type_id, pattern in _ID_PROOF_KEYWORDS:
+        if pattern.search(s):
+            return type_id
+    return None
+
+
+def norm_id_proof(
+    id_type_hint: Any,
+    id_value: Any,
+    required: bool = False,
+) -> Tuple[Optional[int], Optional[str], Optional[str]]:
+    """
+    Normalize ID proof type ID and ID proof number.
+    Mapping:
+      1 = Aadhaar Card
+      4 = Driving License
+      7 = Passport
+      9 = Voter ID Card
+    Returns (id_proof_type_id, id_proof_no, error_message).
+    """
+    raw_val = _clean(id_value)
+    type_id = _detect_id_proof_type(id_type_hint)
+
+    if not raw_val:
+        if required:
+            return None, None, "ID proof number is missing"
+        return type_id, None, None
+
+    if type_id is None:
+        type_id = _detect_id_proof_type(raw_val)
+
+    # Strip any embedded type label prefix from the value (e.g. "Passport - A1234567")
+    cleaned_val = raw_val
+    for _, pattern in _ID_PROOF_KEYWORDS:
+        cleaned_val = pattern.sub("", cleaned_val)
+    cleaned_val = re.sub(r"^[\s:\-–—]+", "", cleaned_val).strip()
+
+    # Infer type from number pattern if still unknown
+    if type_id is None:
+        digits_only = re.sub(r"[\s-]", "", cleaned_val)
+        compact_alnum = re.sub(r"[\s-]", "", cleaned_val).upper()
+        if re.fullmatch(r"\d{12}", digits_only):
+            type_id = 1
+        elif re.fullmatch(r"[A-Z]{3}\d{7}", compact_alnum):
+            type_id = 9
+        elif re.fullmatch(r"[A-Z]\d{7}", compact_alnum):
+            type_id = 7
+        elif re.fullmatch(r"[A-Z]{2}\d{2}[A-Z0-9]{4,}", compact_alnum):
+            type_id = 4
+
+    if type_id == 1:
+        num, err = norm_aadhaar(cleaned_val, required=True)
+        return (1, num, None) if not err else (1, None, err)
+
+    compact = re.sub(r"[\s-]", "", cleaned_val).upper()
+    if type_id == 4:
+        if not re.fullmatch(r"[A-Z0-9]{8,20}", compact) or not re.search(r"\d", compact):
+            return 4, None, "Driving License number is invalid"
+        return 4, compact, None
+    if type_id == 7:
+        if not re.fullmatch(r"[A-Z0-9]{6,15}", compact) or not re.search(r"\d", compact):
+            return 7, None, "Passport number is invalid"
+        return 7, compact, None
+    if type_id == 9:
+        if not re.fullmatch(r"[A-Z0-9]{6,15}", compact) or not re.search(r"\d", compact):
+            return 9, None, "Voter ID number is invalid"
+        return 9, compact, None
+
+    return None, None, "ID proof type is invalid (use Aadhaar Card, Driving License, Passport, or Voter ID Card)"
 
 
 def norm_phone(v: Any) -> Tuple[Optional[str], Optional[str]]:
@@ -534,8 +629,8 @@ class MasterLookup:
             return "Darshan", 2
         return "Darshan", 1
 
-    def resolve_slot_id(self, service: str, service_type_id: int,
-                        slot_text: Optional[str], raw_message: str) -> Optional[int]:
+    def resolve_slot(self, service: str, service_type_id: int,
+                     slot_text: Optional[str], raw_message: str) -> Tuple[Optional[int], Optional[str]]:
         self.load()
         target_text = slot_text or raw_message
         start_t, end_t = _parse_slot_times(target_text)
@@ -551,17 +646,17 @@ class MasterLookup:
                 for r in candidates:
                     st = _time_from_db(r.get("slotstarttime")) or _time_from_db(r.get("slotname"))
                     if st == start_t:
-                        return int(r["slmid"])
+                        return int(r["slmid"]), _clean(r.get("servicename")) or _clean(r.get("slotname"))
                 for r in candidates:
                     st = _time_from_db(r.get("slotstarttime")) or _time_from_db(r.get("slotname"))
                     if st and (st[0] % 12, st[1]) == (start_t[0] % 12, start_t[1]):
-                        return int(r["slmid"])
+                        return int(r["slmid"]), _clean(r.get("servicename")) or _clean(r.get("slotname"))
             # 2. Text match against slotname / servicename
             norm_target = _norm_key(target_text)
             for r in candidates:
                 if _norm_key(r.get("slotname") or "") in norm_target or _norm_key(r.get("servicename") or "") in norm_target:
-                    return int(r["slmid"])
-            return None
+                    return int(r["slmid"]), _clean(r.get("servicename")) or _clean(r.get("slotname"))
+            return None, None
 
         # Darshan slot matching
         candidates = [r for r in self.darshan_slots if int(r["darshantypeid"]) == service_type_id]
@@ -571,17 +666,22 @@ class MasterLookup:
             for r in candidates:
                 db_s, db_e = _parse_slot_times(r.get("slotname") or "")
                 if db_s and db_s == start_t and (not end_t or not db_e or db_e == end_t):
-                    return int(r["slotid"])
+                    return int(r["slotid"]), _clean(r.get("slotname"))
             # Match by hour even if AM/PM was ambiguous (e.g. "11 to 12 Am" vs "11:00 AM - 12:00 PM")
             for r in candidates:
                 db_s, db_e = _parse_slot_times(r.get("slotname") or "")
                 if db_s and (db_s[0] % 12, db_s[1]) == (start_t[0] % 12, start_t[1]):
-                    return int(r["slotid"])
+                    return int(r["slotid"]), _clean(r.get("slotname"))
         norm_target = _norm_key(target_text)
         for r in candidates:
             if _norm_key(r.get("slotname") or "") == norm_target:
-                return int(r["slotid"])
-        return None
+                return int(r["slotid"]), _clean(r.get("slotname"))
+        return None, None
+
+    def resolve_slot_id(self, service: str, service_type_id: int,
+                        slot_text: Optional[str], raw_message: str) -> Optional[int]:
+        slot_id, _ = self.resolve_slot(service, service_type_id, slot_text, raw_message)
+        return slot_id
 
     def resolve_state_id(self, state_name: Optional[str]) -> Optional[int]:
         if not state_name:
@@ -614,8 +714,15 @@ _ALIASES = {
     "service_type": ["darshan type", "darshan", "dharshan", "service type", "service", "aarti", "aarthi"],
     "service_date": ["darshan date", "date", "service date"],
     "service_slot": ["darshan time", "time", "service slot", "slot", "darshan slot", "time slot"],
-    "aadhaar": ["aadhaar number", "aadhar number", "aadhaar no", "aadhar no",
+    "aadhaar": ["aadhaar card", "aadhar card", "aadhaar number", "aadhar number", "aadhaar no", "aadhar no",
                 "aadhaar", "aadhar", "adhaar", "uid", "uid no", "uid number"],
+    "driving_license": ["driving license", "driving licence", "driving license no", "driving licence no",
+                        "driving license number", "driving licence number", "dl no", "dl number", "dl"],
+    "passport": ["passport number", "passport no", "passport"],
+    "voter_id": ["voter id card", "voter id number", "voter id no", "voter id",
+                 "epic no", "epic number", "epic", "voter card"],
+    "id_proof_type": ["id proof type", "id type", "proof type", "document type", "doc type"],
+    "id_proof_no": ["id proof number", "id proof no", "id proof", "id number", "id no", "id card", "id"],
     "phone": ["phone number", "phone no", "phone", "mobile number", "mobile no",
               "mobile", "mob", "contact number", "contact no"],
     "email": ["email", "e mail", "email id"],
@@ -700,7 +807,7 @@ def parse_pilgrims(message: str) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
             last_field = None
             continue
         if _DEVOTEE_HEADER_RE.match(line):
-            if current is not None and any(k in current for k in ("name", "age", "gender", "aadhaar")):
+            if current is not None and any(k in current for k in ("name", "age", "gender", "aadhaar", "id_proof_no")):
                 current = None
             last_field = None
             continue
@@ -753,7 +860,11 @@ def parse_pilgrims(message: str) -> Tuple[Dict[str, Any], List[Dict[str, Any]]]:
             if current is None or (field == "name" and "name" in current):
                 current = {}
                 pilgrims.append(current)
-            current[field] = value
+            if field in ("aadhaar", "driving_license", "passport", "voter_id"):
+                current["id_proof_type"] = field
+                current["id_proof_no"] = value
+            else:
+                current[field] = value
             last_field = field
             continue
 
@@ -799,18 +910,19 @@ def parse_whatsapp_message(
 
     if use_db:
         lkp = lookup or MasterLookup()
-        service, service_type_id = lkp.resolve_service(
+        service, sub_type_id = lkp.resolve_service(
             shared.get("service_type"), shared.get("service_slot"), message
         )
-        slot_id = lkp.resolve_slot_id(
-            service, service_type_id, shared.get("service_slot"), message
+        service_type_id = 1 if service == "Aarti" else 2
+        slot_id, slot_name = lkp.resolve_slot(
+            service, sub_type_id, shared.get("service_slot"), message
         )
         state_id = lkp.resolve_state_id(shared.get("state"))
         district_id = lkp.resolve_district_id(state_id, shared.get("district"))
     else:
         service = "Aarti" if re.search(r"\b(aarti|aarthi)\b", message, re.I) else "Darshan"
-        service_type_id = 2 if (service == "Darshan" and re.search(r"\b(vishist|vishisht)\b", message, re.I)) else 1
-        slot_id, state_id, district_id = None, None, None
+        service_type_id = 1 if service == "Aarti" else 2
+        slot_id, slot_name, state_id, district_id = None, None, None, None
 
     records: List[Dict[str, Any]] = []
     for idx, p in enumerate(raw_pilgrims):
@@ -819,21 +931,28 @@ def parse_whatsapp_message(
         name, e1 = norm_name(p.get("name"))
         age, e2 = norm_age(p.get("age"))
         gender, e3 = norm_gender(p.get("gender"))
-        aadhaar, e4 = norm_aadhaar(p.get("aadhaar"), required=False)
+        id_type_id, id_proof_no, e4 = norm_id_proof(
+            p.get("id_proof_type"),
+            p.get("id_proof_no") or p.get("aadhaar"),
+            required=False,
+        )
         for err in (e1, e2, e3, e4):
             if err:
                 problems.append(f"{label}: {err}")
 
+        keep_id = bool(id_proof_no) and (is_primary or bool(id_proof_no))
         records.append({
             "service": service,
             "service_type_id": service_type_id,
             "slot_id": slot_id,
+            "slot_name": slot_name,
             "service_date": service_date,
             "name": name,
             "age": age,
             "gender": gender,
             "is_primary": is_primary,
-            "aadhaar": aadhaar if is_primary or aadhaar else None,
+            "id_proof_type_id": id_type_id if keep_id else None,
+            "id_proof_no": id_proof_no if keep_id else None,
             "mobile_no": phone if is_primary else None,
             "state_name": _clean(shared.get("state")),
             "state_id": state_id,
@@ -862,17 +981,21 @@ _PARSED_COL_ALIASES = {
     "service": ["service", "servicename", "service_name", "servicetype", "service_type"],
     "service_type_id": ["servicetypeid", "service_type_id", "darshantypeid", "aartitypeid"],
     "slot_id": ["slotid", "slot_id", "slmid"],
+    "slot_name": ["slotname", "slot_name"],
     "service_date": ["servicedate", "service_date", "darshandate", "darshan_date"],
     "name": ["name", "pilgrimname", "pilgrim_name", "devoteename", "devotee_name"],
     "age": ["age"],
     "gender": ["gender", "sex"],
     "is_primary": ["isprimary", "is_primary", "primaryflag", "is_main"],
-    "aadhaar": ["aadhaar", "aadhar", "aadhaarno", "aadharno", "aadhaar_no", "uid"],
+    "id_proof_type_id": ["idprooftypeid", "idprooftype_id", "id_proof_type_id"],
+    "id_proof_no": ["idprooftypeno", "idprooftype_no", "id_proof_type_no", "idproofno", "id_proof_no",
+                    "aadhaar", "aadhar", "aadhaarno", "aadharno", "aadhaar_no", "uid"],
     "mobile_no": ["mobileno", "mobile_no", "mobile", "phone", "phoneno"],
     "state_id": ["stateid", "state_id", "smid"],
     "district_id": ["districtid", "distictid", "district_id", "dmid"],
     "address": ["address"],
     "remarks": ["remarks", "remark", "rawmessage", "raw_message", "message", "content"],
+    "createdby": ["createdby", "created_by"],
 }
 
 
@@ -995,11 +1118,109 @@ def _load_tables():
     return eng, req_tbl, parsed_tbl, req_id_col, req_content_col, parsed_req_id_col
 
 
-def _insert_parsed_rows(conn, parsed_tbl: Table, req_id: Any, records: List[Dict[str, Any]]) -> int:
+_SENDER_COL_CANDIDATES = [
+    "sender", "submitted_by", "mobileno", "mobile_no", "mobile",
+    "phone", "phoneno", "phone_no", "from", "whatsappno", "whatsapp_no",
+    "contactno", "contact_no",
+]
+
+
+def _resolve_referral_contact_id(conn, sender_val: Any, eng=None) -> Optional[int]:
+    """Look up sender phone number or ID in darshanmanagement.wareferralcontacts and return its ID."""
+    if sender_val is None or str(sender_val).strip() == "":
+        return None
+    try:
+        ref_tbl = _resolve_table(["wareferralcontacts", "wareferralcontact"], target_engine=eng or conn.engine)
+    except Exception as exc:
+        log.warning("Could not load wareferralcontacts table: %s", exc)
+        return None
+
+    id_col = _find_col(
+        ref_tbl,
+        ["id", "referralid", "referralcontactid", "wareferralcontactid", "contactid", "userid"],
+    )
+    if not id_col and ref_tbl.primary_key.columns:
+        id_col = list(ref_tbl.primary_key.columns)[0].name
+    if not id_col:
+        return None
+
+    phone_col = _find_col(
+        ref_tbl,
+        ["mobileno", "mobile_no", "mobile", "phoneno", "phone_no", "phone",
+         "contactno", "contact_no", "whatsappno", "whatsapp_no", "number", "sender"],
+    )
+    isactive_col = _find_col(ref_tbl, ["isactive", "is_active", "active"])
+
+    stmt = select(ref_tbl)
+    if isactive_col:
+        if "bool" in _col_type_name(ref_tbl.c[isactive_col]):
+            stmt = stmt.where(ref_tbl.c[isactive_col] == True)
+        else:
+            stmt = stmt.where(ref_tbl.c[isactive_col] == 1)
+
+    sender_str = str(sender_val).strip()
+    sender_digits = re.sub(r"\D", "", sender_str)
+    sender_last10 = sender_digits[-10:] if len(sender_digits) >= 10 else None
+
+    rows = conn.execute(stmt).fetchall()
+    if phone_col:
+        for row in rows:
+            rmap = row._mapping
+            raw_phone = rmap.get(phone_col)
+            if raw_phone is None:
+                continue
+            p_str = str(raw_phone).strip()
+            if p_str == sender_str:
+                return int(rmap[id_col])
+            p_digits = re.sub(r"\D", "", p_str)
+            if sender_last10 and len(p_digits) >= 10 and p_digits[-10:] == sender_last10:
+                return int(rmap[id_col])
+
+    if sender_str.isdigit():
+        target_id = int(sender_str)
+        for row in rows:
+            rmap = row._mapping
+            if rmap.get(id_col) is not None and int(rmap[id_col]) == target_id:
+                return int(rmap[id_col])
+
+    return None
+
+
+def _resolve_request_createdby(conn, eng, req_tbl: Table, rmap: Any) -> Optional[int]:
+    """Resolve createdby ID from warequests row (existing createdby or sender -> wareferralcontacts)."""
+    createdby_col = _find_col(req_tbl, ["createdby", "created_by"])
+    if createdby_col:
+        existing = rmap.get(createdby_col)
+        if existing is not None and str(existing).strip() not in ("", "0"):
+            s_existing = str(existing).strip()
+            if s_existing.isdigit():
+                val_int = int(s_existing)
+                if len(s_existing) >= 10:
+                    resolved = _resolve_referral_contact_id(conn, existing, eng=eng)
+                    return resolved if resolved is not None else val_int
+                return val_int
+            resolved = _resolve_referral_contact_id(conn, existing, eng=eng)
+            if resolved is not None:
+                return resolved
+
+    sender_col = _find_col(req_tbl, _SENDER_COL_CANDIDATES)
+    if sender_col and rmap.get(sender_col):
+        return _resolve_referral_contact_id(conn, rmap.get(sender_col), eng=eng)
+    return None
+
+
+def _insert_parsed_rows(
+    conn,
+    parsed_tbl: Table,
+    req_id: Any,
+    records: List[Dict[str, Any]],
+    createdby: Optional[int] = None,
+) -> int:
     inserted = 0
+    createdby_val = createdby if createdby is not None else 0
     for rec in records:
         payload: Dict[str, Any] = {}
-        rec_with_id = {"requestid": str(req_id), **rec}
+        rec_with_id = {"requestid": str(req_id), "createdby": createdby_val, **rec}
         for canonical, cands in _PARSED_COL_ALIASES.items():
             col_name = _find_col(parsed_tbl, cands)
             if col_name and canonical in rec_with_id:
@@ -1010,7 +1231,7 @@ def _insert_parsed_rows(conn, parsed_tbl: Table, req_id: Any, records: List[Dict
         for audit_name, audit_val in (
             ("isactive", 1),
             ("createdon", datetime.now()),
-            ("createdby", 0),
+            ("createdby", createdby_val),
         ):
             col_name = _find_col(parsed_tbl, [audit_name])
             if col_name and col_name not in payload:
@@ -1023,7 +1244,18 @@ def _insert_parsed_rows(conn, parsed_tbl: Table, req_id: Any, records: List[Dict
     return inserted
 
 
-def _mark_warequest_parsed(conn, req_tbl: Table, req_id_col: str, req_id: Any, ok: bool, note: Optional[str] = None):
+def _mark_warequest_parsed(
+    conn,
+    req_tbl: Table,
+    req_id_col: str,
+    req_id: Any,
+    ok: bool,
+    note: Optional[str] = None,
+    createdby: Optional[int] = None,
+    noofdevotees: Optional[int] = None,
+    noofmales: Optional[int] = None,
+    nooffemales: Optional[int] = None,
+):
     updates: Dict[str, Any] = {}
     isparsed_col = _find_col(req_tbl, ["isparsed", "is_parsed"])
     if isparsed_col:
@@ -1037,10 +1269,28 @@ def _mark_warequest_parsed(conn, req_tbl: Table, req_id_col: str, req_id: Any, o
     if updatedby_col:
         val = 0 if any(k in _col_type_name(req_tbl.c[updatedby_col]) for k in ("int", "numeric")) else "python_parser"
         updates[updatedby_col] = _coerce_for_col(req_tbl.c[updatedby_col], val)
-    if note:
+
+    remark_val = note if note is not None else ("parsed" if ok else None)
+    if remark_val:
         remarks_col = _find_col(req_tbl, ["remarks", "remark"])
         if remarks_col:
-            updates[remarks_col] = _coerce_for_col(req_tbl.c[remarks_col], note)
+            updates[remarks_col] = _coerce_for_col(req_tbl.c[remarks_col], remark_val)
+
+    if createdby is not None:
+        createdby_col = _find_col(req_tbl, ["createdby", "created_by"])
+        if createdby_col:
+            updates[createdby_col] = _coerce_for_col(req_tbl.c[createdby_col], createdby)
+
+    for col_cands, count_val in (
+        (["noofdevotees", "no_of_devotees"], noofdevotees),
+        (["noofmales", "no_of_males"], noofmales),
+        (["nooffemales", "no_of_females"], nooffemales),
+    ):
+        if count_val is not None:
+            col_name = _find_col(req_tbl, col_cands)
+            if col_name:
+                updates[col_name] = _coerce_for_col(req_tbl.c[col_name], count_val)
+
     if updates:
         conn.execute(
             req_tbl.update()
@@ -1058,23 +1308,24 @@ def insert_warequest(content: str, sender: Optional[str] = None) -> str:
     if req_col_obj.server_default is None and ("uuid" in _col_type_name(req_col_obj) or "char" in _col_type_name(req_col_obj)):
         payload[req_id_col] = _coerce_for_col(req_col_obj, uuid.uuid4())
 
-    sender_col = _find_col(req_tbl, ["sender", "submitted_by", "mobileno", "mobile", "phone", "from"])
+    sender_col = _find_col(req_tbl, _SENDER_COL_CANDIDATES)
     if sender_col and sender:
         payload[sender_col] = sender
 
-    for col_name, default_val in (
-        ("isparsed", 0),
-        ("isactive", 1),
-        ("createdon", datetime.now()),
-        ("createdby", 0),
-    ):
-        found = _find_col(req_tbl, [col_name])
-        if found and found not in payload:
-            col = req_tbl.c[found]
-            if col.server_default is None:
-                payload[found] = _coerce_for_col(col, default_val)
-
     with eng.begin() as conn:
+        resolved_createdby = _resolve_referral_contact_id(conn, sender, eng=eng) if sender else None
+        for col_name, default_val in (
+            ("isparsed", 0),
+            ("isactive", 1),
+            ("createdon", datetime.now()),
+            ("createdby", resolved_createdby if resolved_createdby is not None else 0),
+        ):
+            found = _find_col(req_tbl, [col_name])
+            if found and found not in payload:
+                col = req_tbl.c[found]
+                if col.server_default is None or col_name == "createdby":
+                    payload[found] = _coerce_for_col(col, default_val)
+
         res = conn.execute(
             req_tbl.insert().values(**payload).returning(req_tbl.c[req_id_col])
         )
@@ -1106,16 +1357,36 @@ def process_single_request(request_id: str) -> Dict[str, Any]:
         if not row:
             return {"status": "not_found", "requestid": req_id_str, "inserted_pilgrims": 0}
 
-        msg = row._mapping[req_content_col] or ""
+        rmap = row._mapping
+        msg = rmap[req_content_col] or ""
+        resolved_createdby = _resolve_request_createdby(conn, eng, req_tbl, rmap)
         res = parse_whatsapp_message(msg, lookup=lookup, use_db=True)
         if res["problems"] or not res["records"]:
             err_msg = "; ".join(res["problems"]) if res["problems"] else "No pilgrim details found"
             log.warning("requestid=%s skipped due to problems: %s | shared=%s", req_id_str, res["problems"], res["shared"])
-            _mark_warequest_parsed(conn, req_tbl, req_id_col, req_id_str, ok=False, note=err_msg)
+            _mark_warequest_parsed(
+                conn, req_tbl, req_id_col, req_id_str, ok=False, note=err_msg, createdby=resolved_createdby
+            )
             return {"status": "skipped", "requestid": req_id_str, "problems": res["problems"], "inserted_pilgrims": 0}
 
-        count = _insert_parsed_rows(conn, parsed_tbl, req_id_str, res["records"])
-        _mark_warequest_parsed(conn, req_tbl, req_id_col, req_id_str, ok=True)
+        records = res["records"]
+        total_devotees = len(records)
+        total_males = sum(1 for r in records if r.get("gender") == "Male")
+        total_females = sum(1 for r in records if r.get("gender") == "Female")
+
+        count = _insert_parsed_rows(conn, parsed_tbl, req_id_str, records, createdby=resolved_createdby)
+        _mark_warequest_parsed(
+            conn,
+            req_tbl,
+            req_id_col,
+            req_id_str,
+            ok=True,
+            note="parsed",
+            createdby=resolved_createdby,
+            noofdevotees=total_devotees,
+            noofmales=total_males,
+            nooffemales=total_females,
+        )
         return {"status": "parsed", "requestid": req_id_str, "inserted_pilgrims": count}
 
 
@@ -1154,17 +1425,36 @@ def process_warequests(limit: int = 100) -> Dict[str, int]:
             req_id = str(rmap[req_id_col])
             msg = rmap[req_content_col] or ""
             processed += 1
+            resolved_createdby = _resolve_request_createdby(conn, eng, req_tbl, rmap)
 
             res = parse_whatsapp_message(msg, lookup=lookup, use_db=True)
             if res["problems"] or not res["records"]:
                 failed += 1
                 err_msg = "; ".join(res["problems"]) if res["problems"] else "No pilgrim details found"
                 log.warning("requestid=%s skipped due to problems: %s | shared=%s", req_id, res["problems"], res["shared"])
-                _mark_warequest_parsed(conn, req_tbl, req_id_col, req_id, ok=False, note=err_msg)
+                _mark_warequest_parsed(
+                    conn, req_tbl, req_id_col, req_id, ok=False, note=err_msg, createdby=resolved_createdby
+                )
                 continue
 
-            inserted += _insert_parsed_rows(conn, parsed_tbl, req_id, res["records"])
-            _mark_warequest_parsed(conn, req_tbl, req_id_col, req_id, ok=True)
+            records = res["records"]
+            total_devotees = len(records)
+            total_males = sum(1 for r in records if r.get("gender") == "Male")
+            total_females = sum(1 for r in records if r.get("gender") == "Female")
+
+            inserted += _insert_parsed_rows(conn, parsed_tbl, req_id, records, createdby=resolved_createdby)
+            _mark_warequest_parsed(
+                conn,
+                req_tbl,
+                req_id_col,
+                req_id,
+                ok=True,
+                note="parsed",
+                createdby=resolved_createdby,
+                noofdevotees=total_devotees,
+                noofmales=total_males,
+                nooffemales=total_females,
+            )
 
     return {"processed_requests": processed, "inserted_pilgrims": inserted, "skipped": failed}
 
